@@ -2,6 +2,12 @@
 
 A Mac app that opens the live PMF Equity Risk dashboard
 (https://claude.ai/artifact/DedtsJRrMie2LAjCo9oJBS) in its own window, with its own Dock icon.
+The window shows only the dashboard, without Claude's top bar (title, Share, Sign in).
+
+While it loads, the app shows its icon drawing the risk line. When you reload, the current
+dashboard stays on screen with a thin progress line at the top, then fades into the new version,
+and a note shows the time of the data. With Reduce Motion on (System Settings → Accessibility →
+Display), the app and the dashboard skip these animations.
 
 ## How the data stays current
 
@@ -64,7 +70,8 @@ Links to other sites open in your default browser.
 ./build.sh --install  # also copies it to /Applications
 ```
 
-Needs the Xcode command-line tools. The source is `Sources/main.swift`. The icon comes from
+Needs the Xcode command-line tools. The source is `Sources/main.swift`, plus the animations in
+`Sources/Motion.swift`. The icon comes from
 `Tools/make_icon.swift`; delete `Resources/AppIcon.icns` to regenerate it.
 
 To point the app at a different artifact, change `artifactURL` in `Sources/main.swift` and rebuild.

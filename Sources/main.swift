@@ -8,7 +8,8 @@
 // never signed in to Claude); --snapshot <file.png> saves what the window shows
 // about 12 seconds after loading, then quits; --reload-once reloads after the first
 // load, as ⌘R does, before the snapshot; --url <url> loads another address (to test
-// the offline page).
+// the offline page); --capture <prefix> saves the whole window (splash and toast
+// included) at a few moments, as <prefix>-<moment>.png.
 
 import Cocoa
 import WebKit
@@ -24,9 +25,23 @@ enum Config {
     static let appName = "PMF Equity Risk"
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     private var window: NSWindow!
     private var webView: WKWebView!
+    private var container: NSView!
+    private var splash: SplashView?
+    private let progress = ProgressLine(frame: NSRect(x: 0, y: 0, width: 100, height: 2.5))
+    private let toast = Toast()
+    private var freezeFrame: NSImageView?
+    private var awaitingReady = false
+    private var isRefresh = false
+    private var readyWork: DispatchWorkItem?
+    private var progressObservation: NSKeyValueObservation?
+    private let capturePrefix: String? = {
+        let a = CommandLine.arguments
+        guard let i = a.firstIndex(of: "--capture"), i + 1 < a.count else { return nil }
+        return a[i + 1]
+    }()
     private var lastLoaded: Date?
     private var showingErrorPage = false
     private var refreshTimer: Timer?
@@ -48,7 +63,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = ephemeral ? .nonPersistent() : .default()
-        webView = WKWebView(frame: .zero, configuration: config)
+        // The dashboard is drawn inside a frame on claudeusercontent.com. This tells the app
+        // when that frame has finished loading, so the splash or the frozen picture of the
+        // previous load can fade into the drawn page instead of a blank one.
+        let ready = WKUserScript(source: """
+            (function(){ if (!/claudeusercontent\\.com$/.test(location.hostname)) return;
+              function send(){ try { window.webkit.messageHandlers.pmfReady.postMessage(1) } catch (e) {} }
+              // Report only once the page has text and two frames have been painted.
+              function painted(){ if (!document.body || !document.body.innerText.trim()) return setTimeout(painted, 100);
+                requestAnimationFrame(function(){ requestAnimationFrame(send) }) }
+              if (document.readyState === 'complete') painted(); else addEventListener('load', painted, { once: true });
+            })();
+            """, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
+        config.userContentController.addUserScript(ready)
+        config.userContentController.add(self, name: "pmfReady")
+        // Claude's artifact page has a top bar (title, Share, Sign in, notice) that is browser
+        // chrome, not part of the dashboard. The page has its own switch to hide that bar and
+        // give the dashboard the full window; this turns it on, and back on if the page resets
+        // it. If a future version of the page drops the switch, the bar simply shows again.
+        let chrome = WKUserScript(source: """
+            (function(){ if (location.hostname !== 'claude.ai' || !location.pathname.startsWith('/artifact/')) return;
+              var root = document.documentElement;
+              function hide(){ if (!root.hasAttribute('data-header-hidden')) root.setAttribute('data-header-hidden', '') }
+              hide();
+              new MutationObserver(hide).observe(root, { attributes: true, attributeFilter: ['data-header-hidden'] });
+            })();
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        config.userContentController.addUserScript(chrome)
+        webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 880), configuration: config)
+        webView.autoresizingMask = [.width, .height]
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = false
@@ -63,7 +106,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         window.backgroundColor = Self.pageBackground
         window.minSize = NSSize(width: 420, height: 480)
         window.tabbingMode = .disallowed
-        window.contentView = webView
+
+        container = NSView(frame: webView.frame)
+        container.wantsLayer = true
+        container.addSubview(webView)
+        progress.frame = NSRect(x: 0, y: container.bounds.height - 2.5, width: container.bounds.width, height: 2.5)
+        progress.autoresizingMask = [.width, .minYMargin]
+        container.addSubview(progress)
+        container.addSubview(toast)
+        let splash = SplashView(frame: container.bounds)
+        splash.autoresizingMask = [.width, .height]
+        container.addSubview(splash)
+        self.splash = splash
+        window.contentView = container
+        progressObservation = webView.observe(\.estimatedProgress) { [weak self] wv, _ in
+            DispatchQueue.main.async { self?.progress.set(0.1 + wv.estimatedProgress * 0.75) }
+        }
         window.center()
         window.setFrameAutosaveName("PMFEquityRiskMain")
         window.makeKeyAndOrderFront(nil)
@@ -83,7 +141,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             // Fallback in case the page never reports that it finished loading.
             DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self] in self?.takeSnapshotAndQuit() }
         }
+        if capturePrefix != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.capture("splash-early") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in self?.capture("splash-drawn") }
+        }
         loadDashboard()
+    }
+
+    // MARK: Motion around loads
+
+    /// Covers the page with a still picture of itself while a refresh loads, so it
+    /// crossfades to the new numbers instead of flashing blank.
+    private func freeze(then load: @escaping () -> Void) {
+        guard splash == nil, freezeFrame == nil, !showingErrorPage, lastLoaded != nil else { return load() }
+        webView.takeSnapshot(with: nil) { [weak self] image, _ in
+            guard let self else { return }
+            if let image {
+                let still = NSImageView(frame: self.webView.frame)
+                still.image = image
+                still.imageScaling = .scaleAxesIndependently
+                still.autoresizingMask = [.width, .height]
+                self.container.addSubview(still, positioned: .above, relativeTo: self.webView)
+                self.freezeFrame = still
+            }
+            load()
+        }
+    }
+
+    private func thaw(animated: Bool = true) {
+        guard let still = freezeFrame else { return }
+        freezeFrame = nil
+        guard animated else { return still.removeFromSuperview() }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = reduceMotion ? 0.15 : 0.4
+            still.animator().alphaValue = 0
+        }, completionHandler: { still.removeFromSuperview() })
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "pmfReady", awaitingReady else { return }
+        // Frames can report one after another; wait for the last, then a beat for it to paint.
+        scheduleReady(after: 0.35)
+    }
+
+    private func scheduleReady(after delay: TimeInterval) {
+        readyWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.dashboardReady() }
+        readyWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func dashboardReady() {
+        guard awaitingReady else { return }
+        awaitingReady = false
+        log("dashboard ready (refresh=\(isRefresh))")
+        if let s = splash { splash = nil; s.dismiss() }
+        thaw()
+        progress.finish()
+        if isRefresh {
+            let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short)
+            toast.show("Up to date as of \(time)", in: container)
+            if capturePrefix != nil {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.capture("toast") }
+            }
+        } else if capturePrefix != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.capture("ready") }
+        }
+    }
+
+    /// Saves the whole window, the app's own layers included (testing only).
+    private func capture(_ moment: String) {
+        guard let prefix = capturePrefix, let layer = container.layer else { return }
+        let scale = window.backingScaleFactor
+        let size = container.bounds.size
+        guard let ctx = CGContext(data: nil, width: Int(size.width * scale), height: Int(size.height * scale),
+                                  bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        ctx.scaleBy(x: scale, y: scale)
+        (layer.presentation() ?? layer).render(in: ctx)
+        guard let image = ctx.makeImage() else { return }
+        let rep = NSBitmapImageRep(cgImage: image)
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(prefix)-\(moment).png"))
+        // The page itself is drawn out of process; WebKit's own snapshot shows what is really on it.
+        webView.takeSnapshot(with: nil) { img, _ in
+            if let tiff = img?.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+                try? png.write(to: URL(fileURLWithPath: "\(prefix)-\(moment)-web.png"))
+            }
+        }
+        print("captured \(moment)"); fflush(stdout)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -91,6 +236,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     // MARK: Loading
 
     @objc func loadDashboard() {
+        isRefresh = lastLoaded != nil && splash == nil
+        awaitingReady = true
+        if isRefresh { progress.begin() }
+        freeze { [weak self] in self?.startLoad() }
+    }
+
+    private func startLoad() {
         showingErrorPage = false
         window.subtitle = "Loading latest data…"
         // The numbers live in a frame inside the page, so a cache policy on the top-level
@@ -118,10 +270,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         lastLoaded = Date()
         let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short)
         window.subtitle = "Refreshed \(time)"
+        // If the frame never reports in, don't leave the splash or the still picture up.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+            if self?.awaitingReady == true { self?.dashboardReady() }
+        }
         if reloadOnce {
             reloadOnce = false
-            log("reloading, as ⌘R does")
-            loadDashboard()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                self?.log("reloading, as ⌘R does")
+                self?.loadDashboard()
+            }
             return
         }
         if snapshotPath != nil, !snapshotScheduled {
@@ -145,6 +303,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if e.domain == "WebKitErrorDomain" && e.code == 102 { return }
         log("load failed: \(e.domain) \(e.code) \(e.localizedDescription)")
         showingErrorPage = true
+        awaitingReady = false
+        readyWork?.cancel()
+        if let s = splash { splash = nil; s.dismiss() }
+        thaw(animated: false)
+        progress.cancel()
         window.subtitle = "Offline"
         webView.loadHTMLString(Self.errorPage(e.localizedDescription), baseURL: nil)
         if snapshotPath != nil, !snapshotScheduled {
